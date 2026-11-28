@@ -35,6 +35,16 @@ modifications at a proteome-wide scale. PLoS biology, 20(5):e3001636.
 > Angelopoulos, A. N., Bates, S., Fannjiang, C., Jordan, M. I., and Zrnic, T. (2023b).
 Prediction-powered inference: Data sets. 10.5281/zenodo.8397451.
 
-Note that for each of these datasets, [additional processing steps](https://github.com/DanKluger/Predict-Then-Debias_Bootstrap/blob/main/Datasets/ReadAndProcessData.Rmd) were taken before uploading the data to this repository as part of the following paper:
+Note that for each of the above datasets, [additional processing steps](https://github.com/DanKluger/Predict-Then-Debias_Bootstrap/blob/main/Datasets/ReadAndProcessData.Rmd) were taken before uploading the data to this repository as part of the following paper:
 
 > Dan M. Kluger, Kerri Lu, Tijana Zrnic, Sherrie Wang, and Stephen Bates (2025). Prediction-Powered Inference with Imputed Covariates and Nonuniform Sampling. 2501.18577 [stat.ME]  [https://arxiv.org/abs/2501.18577](https://arxiv.org/abs/2501.18577)
+
+
+The crop yield dataset corresponds to the following paper and was downloaded from Zenodo:
+
+> Li, H. H., Irgau, M., Janmohamed, N., Rieckmann, K. S., & Lobell, D. B. (2026). Scalable Vision-Guided Crop Yield Estimation. Proceedings of the AAAI Conference on Artificial Intelligence, 40(1), 615–622. https://doi.org/10.1609/aaai.v40i1.37026
+>
+> 
+> Irgau, M., Li, H., Lobell, D., Janmohamed, N., & Rieckmann, K. (2025). Scalable Vision-Guided Crop Yield Estimation Dataset. Zenodo. https://doi.org/10.5281/zenodo.17626117
+
+
