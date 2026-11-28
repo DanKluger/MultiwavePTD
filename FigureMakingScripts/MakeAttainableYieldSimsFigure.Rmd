@@ -1,0 +1,200 @@
+---
+title: "Make Attainable Yield Sims Figure"
+author: "Dan Kluger"
+date: "`r Sys.Date()`"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+
+```{r}
+library(ggplot2)
+library(patchwork)
+
+load(paste0(getwd(),"/../SimulationResults/CropYieldQ95Sims.RData"))
+load(paste0(getwd(),"/../Processed_Datasets/CropYieldZim24.RData"))
+R <- CropYieldQ95Sims
+trueGamma <- as.numeric(quantile(CropYieldDatFormatted$ProxyDat$Yield, q))
+```
+
+```{r}
+#Same formulas as MakeBaselineAndRakingComparisonFigures.Rmd
+getMetrics <- function(EstsAndCIs,groundTruth){
+  nDropped <- sum(!complete.cases(EstsAndCIs))
+  if(nDropped>0) cat(sprintf("  (dropping %d/%d replicate(s) with non-finite CIs)\n",nDropped,nrow(EstsAndCIs)))
+  EstsAndCIs <- EstsAndCIs[complete.cases(EstsAndCIs),,drop=FALSE]
+  EstsVec <- EstsAndCIs[,'Estimate']
+  SquaredErr <- (EstsVec-groundTruth)^2
+  RMSEout <- sqrt(mean(SquaredErr))
+  AsympVarianceMSE <- var(SquaredErr)
+  AsympVarianceRMSE <- AsympVarianceMSE * (1/(4*mean(SquaredErr)))
+  RMSE_SEOut <- sqrt(AsympVarianceRMSE/length(SquaredErr))
+
+  Covers <- I((EstsAndCIs[,'CI_ub'] >= groundTruth) & (EstsAndCIs[,'CI_lb'] <= groundTruth))
+  CoverageOut <- mean(Covers)
+  CoverageSEOut <- sqrt(mean(Covers)*(1-mean(Covers))/nrow(EstsAndCIs))
+
+  list(RMSE=RMSEout,RMSE_SE=RMSE_SEOut,Coverage=CoverageOut,CoverageSE=CoverageSEOut)
+}
+
+extractMethodRow <- function(CIsMethod,nLabelMethod,CIsBaseline,nLabelBaseline,trueTheta,MethodName){
+  m <- getMetrics(CIsMethod,trueTheta)
+  idxOK <- complete.cases(CIsMethod) & complete.cases(CIsBaseline)
+  widthsBase <- CIsBaseline[idxOK,'CI_ub']-CIsBaseline[idxOK,'CI_lb']
+  widthsMethod <- CIsMethod[idxOK,'CI_ub']-CIsMethod[idxOK,'CI_lb']
+  RelNeff <- ((widthsBase/widthsMethod)^2)*(nLabelBaseline[idxOK]/nLabelMethod[idxOK])
+  data.frame(Method=MethodName,RMSE=m$RMSE,RMSE_SE=m$RMSE_SE,Coverage=m$Coverage,Coverage_SE=m$CoverageSE,
+             EffSampleSizeVsUnif=mean(RelNeff),EffSampleSizeVsUnif_SE=sd(RelNeff)/sqrt(length(RelNeff)))
+}
+```
+
+## AttainableYieldSims
+
+```{r}
+#Shared Method palette/theme across both the violin plots and the bar charts below.
+allMethods <- c("Uniform (ignore image data)","Uniform (PTD)","Uses kNN (no revisiting)","Uses kNN (with revisiting)","Uses copula")
+Fig3Colors <- c("Uniform (ignore image data)"="grey50","Uniform (PTD)"="grey","Uses kNN (no revisiting)"="#FDBF6F",
+                 "Uses kNN (with revisiting)"="#1fd655","Uses copula"="#006400")
+legendNameFig3 <- "Phase II sampling approach"
+
+backgroundTheme <- theme_bw()+
+  theme(panel.grid.major = element_blank(),panel.grid.minor = element_blank(),
+        legend.text = element_text(size=9),legend.title = element_text(size=10),
+        axis.text.y =element_text(size = 7),axis.title.y =element_text(size = 10))
+```
+
+```{r}
+#Bar chart data (all 5 arms, including Classical)
+mUnif <- getMetrics(R$CIsPTDUniform,trueTheta)
+rowUnif <- data.frame(Method="Uniform (PTD)",RMSE=mUnif$RMSE,RMSE_SE=mUnif$RMSE_SE,
+                       Coverage=mUnif$Coverage,Coverage_SE=mUnif$CoverageSE,
+                       EffSampleSizeVsUnif=1,EffSampleSizeVsUnif_SE=0)
+
+rowClassical    <- extractMethodRow(R$CIsClassicalUniform,R$nLabelUniform,R$CIsPTDUniform,R$nLabelUniform,trueTheta,"Uniform (ignore image data)")
+rowKNNNoRevisit <- extractMethodRow(R$CIsKNNNoRevisit,R$nLabelKNNNoRevisit,R$CIsPTDUniform,R$nLabelUniform,trueTheta,"Uses kNN (no revisiting)")
+rowKNNRevisit   <- extractMethodRow(R$CIsKNNRevisit,R$nLabelKNNRevisit,R$CIsPTDUniform,R$nLabelUniform,trueTheta,"Uses kNN (with revisiting)")
+rowCopFittedCop <- extractMethodRow(R$CIsCopFittedCop,R$nLabelCopFittedCop,R$CIsPTDUniform,R$nLabelUniform,trueTheta,"Uses copula")
+
+SummaryDfFig3 <- rbind(rowClassical,rowUnif,rowKNNNoRevisit,rowKNNRevisit,rowCopFittedCop)
+
+SummaryDfFig3$RMSE_normalized <- SummaryDfFig3$RMSE/rowUnif$RMSE
+SummaryDfFig3$RMSE_normalizedSE <- SummaryDfFig3$RMSE_SE/rowUnif$RMSE
+
+SummaryDfFig3$Method <- factor(SummaryDfFig3$Method, levels = allMethods)
+
+print(SummaryDfFig3)
+```
+
+```{r}
+#x-axis (number of Phase II waves per method), shown at the bottom of each of the 3 columns
+#-- but the "Number of waves in Phase II" title itself is shown only once, on the middle
+#column (pB), to avoid repeating it 3 times.
+WaveLabels <- c('1','1','6','6','6')
+
+#Bar panels' y-axis titles are a touch smaller than the violins' -- the 3 stacked panels
+#don't have much vertical room between them to fit the full-size titles.
+barYAxisTitleTheme <- theme(axis.title.y=element_text(size=7))
+
+p1 <- ggplot(SummaryDfFig3,aes(x=Method,y=RMSE_normalized,fill=Method))+geom_bar(stat="identity")+
+  geom_errorbar(aes(ymin=RMSE_normalized-2*RMSE_normalizedSE,ymax=RMSE_normalized+2*RMSE_normalizedSE),width=0.2)+
+  scale_fill_manual(name=legendNameFig3,values=Fig3Colors)+geom_hline(yintercept=1,linetype=2,col="grey")+
+  backgroundTheme+barYAxisTitleTheme+ylab("Normalized RMSE")+theme(axis.title.x=element_blank(),axis.text.x=element_blank(),axis.ticks.x=element_blank(),legend.position="none")
+
+p2 <- ggplot(SummaryDfFig3,aes(x=Method,y=EffSampleSizeVsUnif,fill=Method))+geom_bar(stat="identity")+
+  geom_errorbar(aes(ymin=EffSampleSizeVsUnif-2*EffSampleSizeVsUnif_SE,ymax=EffSampleSizeVsUnif+2*EffSampleSizeVsUnif_SE),width=0.2)+
+  scale_fill_manual(name=legendNameFig3,values=Fig3Colors)+geom_hline(yintercept=1,linetype=2,col="grey")+
+  backgroundTheme+barYAxisTitleTheme+ylab("Relative efficiency")+theme(axis.title.x=element_blank(),axis.text.x=element_blank(),axis.ticks.x=element_blank(),legend.position="none")
+
+p3 <- ggplot(SummaryDfFig3,aes(x=Method,y=Coverage,fill=Method))+geom_bar(stat="identity")+
+  geom_errorbar(aes(ymin=Coverage-2*Coverage_SE,ymax=Coverage+2*Coverage_SE),width=0.2)+
+  scale_fill_manual(name=legendNameFig3,values=Fig3Colors)+geom_hline(yintercept=0.9,linetype=2)+
+  backgroundTheme+barYAxisTitleTheme+ylab("Empirical coverage")+coord_cartesian(ylim=c(0.6,1))+
+  scale_x_discrete(labels=WaveLabels,breaks=allMethods)+
+  theme(axis.text.x=element_text(size=8,angle=0,hjust=0.5),axis.ticks.x=element_line(),
+        axis.title.x=element_blank(),legend.position="none")
+```
+
+```{r}
+#Violin plots (point estimates and CI widths) -- vertical and color-coded by the SAME Method
+#palette as the bar charts above (flipped from the original horizontal orientation so the
+#whole combined figure uses one consistent, vertical orientation, matching the bar-chart
+#convention used elsewhere in this project). True-theta/true-gamma_0 reference lines are
+#solid so they stay visible against the colored violins.
+dfEst <- rbind(
+  data.frame(Method="Uniform (ignore image data)",     Value=R$CIsClassicalUniform[,"Estimate"]),
+  data.frame(Method="Uniform (PTD)",           Value=R$CIsPTDUniform[,"Estimate"]),
+  data.frame(Method="Uses kNN (no revisiting)",        Value=R$CIsKNNNoRevisit[,"Estimate"]),
+  data.frame(Method="Uses kNN (with revisiting)",           Value=R$CIsKNNRevisit[,"Estimate"]),
+  data.frame(Method="Uses copula", Value=R$CIsCopFittedCop[,"Estimate"])
+)
+dfWidth <- rbind(
+  data.frame(Method="Uniform (ignore image data)",     Value=R$CIsClassicalUniform[,"CI_ub"]-R$CIsClassicalUniform[,"CI_lb"]),
+  data.frame(Method="Uniform (PTD)",           Value=R$CIsPTDUniform[,"CI_ub"]-R$CIsPTDUniform[,"CI_lb"]),
+  data.frame(Method="Uses kNN (no revisiting)",        Value=R$CIsKNNNoRevisit[,"CI_ub"]-R$CIsKNNNoRevisit[,"CI_lb"]),
+  data.frame(Method="Uses kNN (with revisiting)",           Value=R$CIsKNNRevisit[,"CI_ub"]-R$CIsKNNRevisit[,"CI_lb"]),
+  data.frame(Method="Uses copula", Value=R$CIsCopFittedCop[,"CI_ub"]-R$CIsCopFittedCop[,"CI_lb"])
+)
+dfEst$Method   <- factor(dfEst$Method,   levels=allMethods)
+dfWidth$Method <- factor(dfWidth$Method, levels=allMethods)
+
+#Violins restore the major grid lines (minor still blank) to match the amount of gridding
+#used in the previous (pre-merge) violin figure -- the shared backgroundTheme blanks both
+#major and minor grid lines, which matches the bar-chart convention but not the violins'.
+violinGridTheme <- theme(panel.grid.major = element_line(colour = "grey92"))
+
+#theta_0/gamma_0 are injected as extra labeled breaks on pA's own (left) y-axis, alongside
+#the usual numeric breaks, rather than annotated inside the panel -- avoids the label sitting
+#on top of a violin body. parse(text=...) renders the mix of plain numbers and plotmath
+#expressions (theta[0] -> theta_0, gamma[0] -> gamma_0) on the same axis.
+yBreaksBase <- pretty(dfEst$Value)
+yBreaksAll <- sort(unique(c(yBreaksBase,trueTheta,trueGamma)))
+yLabelsAll <- ifelse(yBreaksAll==trueTheta,"theta[0]",
+               ifelse(yBreaksAll==trueGamma,"gamma[0]",as.character(yBreaksAll)))
+
+pA <- ggplot(dfEst,aes(x=Method,y=Value,fill=Method))+
+  geom_violin(colour="grey40",scale="width",linewidth=0.4)+
+  geom_hline(yintercept=trueTheta,colour="blue",linewidth=0.8)+
+  geom_hline(yintercept=trueGamma,colour="red",linewidth=0.8)+
+  scale_y_continuous(breaks=yBreaksAll,labels=parse(text=yLabelsAll))+
+  scale_fill_manual(name=legendNameFig3,values=Fig3Colors)+
+  scale_x_discrete(labels=WaveLabels,breaks=allMethods)+
+  backgroundTheme+violinGridTheme+ylab("Point estimate (tons/hectare)")+
+  theme(axis.text.x=element_text(size=8,angle=0,hjust=0.5),axis.ticks.x=element_line(),
+        axis.text.y=element_text(size=9),axis.title.x=element_blank(),legend.position="none")
+
+pB <- ggplot(dfWidth,aes(x=Method,y=Value,fill=Method))+
+  geom_violin(colour="grey40",scale="width",linewidth=0.4)+
+  scale_fill_manual(name=legendNameFig3,values=Fig3Colors)+
+  scale_x_discrete(labels=WaveLabels,breaks=allMethods)+
+  xlab("Number of waves in Phase II")+
+  backgroundTheme+violinGridTheme+ylab("CI width (tons/hectare)")+
+  theme(axis.text.x=element_text(size=8,angle=0,hjust=0.5),axis.ticks.x=element_line(),
+        axis.text.y=element_text(size=9),axis.title.x=element_text(size=10,margin=margin(t=9,unit="pt")),legend.position="none")
+```
+
+```{r}
+#Dummy legend-only panel: an invisible layer (alpha=0) just to drive one shared Method
+#legend, spread horizontally in a single row, spanning the full figure width below all 3
+#columns (rather than being confined to column 3's width, or stacked into a tall narrow
+#column of 5 entries).
+pLegend <- ggplot(SummaryDfFig3,aes(x=Method,y=1,fill=Method))+
+  geom_col(alpha=0)+
+  scale_fill_manual(name=legendNameFig3,values=Fig3Colors)+
+  guides(fill=guide_legend(nrow=1,override.aes=list(alpha=1)))+
+  theme_void()+
+  theme(legend.position="bottom",legend.text=element_text(size=9),legend.title=element_text(size=10),
+        legend.margin=margin(0,0,0,0),legend.box.spacing=unit(1,"pt"),plot.margin=margin(0,0,0,0))
+
+#3 equal-width columns -- violins (columns 1-2) take up 2/3 of the figure, bars (column 3,
+#stacked internally) take up the remaining 1/3.
+BarsStacked <- p1/p2/p3 + plot_layout(heights=c(1,1.1,1.3))
+TopRow <- (pA | pB | BarsStacked) + plot_layout(widths=c(1,1,1))
+pltCombined <- TopRow / pLegend + plot_layout(heights=c(10,1))
+print(pltCombined)
+
+dir.create("../Figures", showWarnings = FALSE)
+ggsave(pltCombined,filename=paste0(getwd(),"/../Figures/AttainableYieldSims.pdf"),width=10,height=4.5)
+```

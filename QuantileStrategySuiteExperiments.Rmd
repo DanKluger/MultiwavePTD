@@ -1,0 +1,185 @@
+---
+title: "Quantile-Specific Strategy Suite (Appendix J.3.3; Figure S5): Tree Cover Q75 + Crop Yield Q95"
+author: "Dan Kluger"
+date: "`r Sys.Date()`"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+Appendix suite developing the quantile-specific strategies (Isotonic, Copula-first-wave, Fitted
+Copula): 4 arms, all with revisit allowed (no no-revisit ablation here -- that's covered
+separately, for crop yield only, in the main text), run on both the Tree Cover 75th-percentile
+experiment and the Crop Yield 95th-percentile experiment. Two baselines were also run:
+
+(a) Classical, uniform Phase 2 sampling (baseline not shown in Figure S5)
+(b) PTD, uniform Phase 2 sampling (baseline shown in Figure S5)
+(c) Multiwave PTD (K=6, uniform wave 1, kNN waves 2-6)
+(d) Multiwave PTD (K=6, uniform wave 1, isotonic waves 2-6)
+(e) Multiwave PTD (K=6, uniform wave 1, fitted-copula waves 2-6)
+(f) Multiwave PTD (K=6, copula wave 1, fitted-copula waves 2-6)
+
+(a) and (b) come for free from one uniform-sampling fit. (c)-(f) go through the shared
+`RunPhase2Multiwave`, with a PiMat-based final refit (same convention used everywhere else for
+genuinely multiwave quantile estimation).
+
+```{r}
+source("helper_function.R")
+source("TwoPhaseSamplingArchitecture.R")
+source("ActiveSamplingStrategies.R")
+source("WeightedPTDImplementations/weightedPTDquantile.R")
+```
+
+```{r}
+load("Processed_Datasets/CropYieldZim24.RData")
+load("Processed_Datasets/Treecover.RData")
+dir.create("SimulationResults", showWarnings = FALSE)
+SimFolderSave <- paste0(getwd(),"/SimulationResults/")
+```
+
+## Generic driver
+
+```{r}
+spearman_to_copula_rho <- function(rho_s){
+  return(2 * sin(pi / 6 * rho_s))
+}
+
+# Runs nSim replicates of the quantile-strategy suite, each replicate sharing one Phase 1
+# draw. Generic across datasets/estimands via q/proxyVar/rho0/PTDRunLocal.
+Run2PhaseQuantileStrategySuite <- function(NP1, nTargVecInp, cVecInp, nSim, GoodDatAllInp, ProxyDatAllInp,
+                                            PTDRunLocal, quantileEstimationInputArgs, alphaInp2 = 0.1,
+                                            overlapThreshFactor = 0.25){
+
+  KPostBurn <- length(nTargVecInp) - 1
+
+  mkMat <- function(){
+    m <- matrix(NA, nrow = nSim, ncol = 3); colnames(m) <- c("Estimate","CI_lb","CI_ub"); m
+  }
+
+  CIsClassicalUniform <- mkMat(); CIsPTDUniform <- mkMat(); nLabelUniform <- rep(NA, nSim)
+  CIsKNNRevisit      <- mkMat(); nLabelKNNRevisit      <- rep(NA, nSim)
+  CIsIsoRevisit      <- mkMat(); nLabelIsoRevisit      <- rep(NA, nSim)
+  CIsUnifFittedCop   <- mkMat(); nLabelUnifFittedCop   <- rep(NA, nSim)
+  CIsCopFittedCop    <- mkMat(); nLabelCopFittedCop    <- rep(NA, nSim)
+
+  StartTime <- proc.time()[3]
+  for(i in 1:nSim){
+
+    if((i %% 100) == 1){
+      print(paste0("Simulation ",i," out of ",nSim,".  Time elapsed = ",(proc.time()[3]-StartTime)/60," minutes"))
+    }
+
+    P1Dat <- Phase1Sampling(GoodDatAll = GoodDatAllInp, ProxyDatAll = ProxyDatAllInp, N = NP1)
+
+    ## (a)/(b) Classical + PTD, uniform sampling, full budget (K=1)
+    BaseP2 <- RunPhase2Multiwave(P1Dat = P1Dat, nTargVecInp = sum(nTargVecInp), cVecInp = 1, P2StrategyVec = "uniform", PTDRunLocal = PTDRunLocal, ParamOfInterest = NULL, alphaInp2 = alphaInp2, quantileEstimationInputArgs = quantileEstimationInputArgs,overlapThreshFactor = overlapThreshFactor)
+    CIsClassicalUniform[i,] <- BaseP2$lastWaveFit$CIsClassical
+    CIsPTDUniform[i,] <- BaseP2$lastWaveFit$CIsPTD
+    nLabelUniform[i] <- sum(complete.cases(BaseP2$datObs$GoodDat))
+
+    ## (c) Unif -> kNN
+    P2KNNRevisit <- RunPhase2Multiwave(P1Dat = P1Dat, nTargVecInp = nTargVecInp, cVecInp = cVecInp,
+                                        P2StrategyVec = c("uniform", rep("ActiveKNNUntunedPTD", KPostBurn)),
+                                        PTDRunLocal = PTDRunLocal, ParamOfInterest = NULL, alphaInp2 = alphaInp2, quantileEstimationInputArgs = quantileEstimationInputArgs, overlapThreshFactor = overlapThreshFactor)
+    FitKNNRevisit <- PTDRunLocal(ProxyDatInp = P2KNNRevisit$datObs$ProxyDat, GoodDatInp = P2KNNRevisit$datObs$GoodDat, WeightsInp = P2KNNRevisit$WFinal, alphaInp = alphaInp2, PiMat = P2KNNRevisit$datObs$Pi)
+    CIsKNNRevisit[i,] <- FitKNNRevisit$CIsPTD
+    nLabelKNNRevisit[i] <- sum(complete.cases(P2KNNRevisit$datObs$GoodDat))
+
+    ## (d) Unif -> isotonic
+    P2IsoRevisit <- RunPhase2Multiwave(P1Dat = P1Dat, nTargVecInp = nTargVecInp, cVecInp = cVecInp,
+                                        P2StrategyVec = c("uniform", rep("IsotonicActivePTDPrevlambdaOpt", KPostBurn)), PTDRunLocal = PTDRunLocal, ParamOfInterest = NULL, alphaInp2 = alphaInp2,
+                                        quantileEstimationInputArgs = quantileEstimationInputArgs,
+                                        overlapThreshFactor = overlapThreshFactor)
+    FitIsoRevisit <- PTDRunLocal(ProxyDatInp = P2IsoRevisit$datObs$ProxyDat, GoodDatInp = P2IsoRevisit$datObs$GoodDat, WeightsInp = P2IsoRevisit$WFinal, alphaInp = alphaInp2, PiMat = P2IsoRevisit$datObs$Pi)
+    CIsIsoRevisit[i,] <- FitIsoRevisit$CIsPTD
+    nLabelIsoRevisit[i] <- sum(complete.cases(P2IsoRevisit$datObs$GoodDat))
+
+    ## (e) Unif -> fitted copula
+    P2UnifFittedCop <- RunPhase2Multiwave(P1Dat = P1Dat, nTargVecInp = nTargVecInp, cVecInp = cVecInp,
+                                    P2StrategyVec = c("uniform", rep("FittedCopulaActivePTD", KPostBurn)),
+                                    PTDRunLocal = PTDRunLocal, ParamOfInterest = NULL, alphaInp2 = alphaInp2, quantileEstimationInputArgs = quantileEstimationInputArgs, overlapThreshFactor = overlapThreshFactor)
+    FitUnifFittedCop <- PTDRunLocal(ProxyDatInp = P2UnifFittedCop$datObs$ProxyDat, GoodDatInp = P2UnifFittedCop$datObs$GoodDat, WeightsInp = P2UnifFittedCop$WFinal, alphaInp = alphaInp2, PiMat = P2UnifFittedCop$datObs$Pi)
+    CIsUnifFittedCop[i,] <- FitUnifFittedCop$CIsPTD
+    nLabelUnifFittedCop[i] <- sum(complete.cases(P2UnifFittedCop$datObs$GoodDat))
+
+    ## (f) Copula -> fitted copula
+    P2CopFittedCop <- RunPhase2Multiwave(P1Dat = P1Dat, nTargVecInp = nTargVecInp, cVecInp = cVecInp,
+                                      P2StrategyVec = c("GaussianBivariateCopula", rep("FittedCopulaActivePTD", KPostBurn)),PTDRunLocal = PTDRunLocal, ParamOfInterest = NULL, alphaInp2 = alphaInp2, quantileEstimationInputArgs = quantileEstimationInputArgs, overlapThreshFactor = overlapThreshFactor)
+    FitCopFittedCop <- PTDRunLocal(ProxyDatInp = P2CopFittedCop$datObs$ProxyDat, GoodDatInp = P2CopFittedCop$datObs$GoodDat,WeightsInp = P2CopFittedCop$WFinal, alphaInp = alphaInp2, PiMat = P2CopFittedCop$datObs$Pi)
+    CIsCopFittedCop[i,] <- FitCopFittedCop$CIsPTD
+    nLabelCopFittedCop[i] <- sum(complete.cases(P2CopFittedCop$datObs$GoodDat))
+  }
+
+  list(CIsClassicalUniform = CIsClassicalUniform, CIsPTDUniform = CIsPTDUniform, nLabelUniform = nLabelUniform,
+       CIsKNNRevisit = CIsKNNRevisit, nLabelKNNRevisit = nLabelKNNRevisit,
+       CIsIsoRevisit = CIsIsoRevisit, nLabelIsoRevisit = nLabelIsoRevisit,
+       CIsUnifFittedCop = CIsUnifFittedCop, nLabelUnifFittedCop = nLabelUnifFittedCop,
+       CIsCopFittedCop = CIsCopFittedCop, nLabelCopFittedCop = nLabelCopFittedCop)
+}
+```
+
+## Crop Yield (q = 0.95)
+
+```{r}
+qCrop        <- 0.95
+nTargTotCrop <- 500
+proxyVarCrop <- "Yield"
+NP1Crop      <- 10000
+KPostBurn    <- 5
+BurnFrac     <- 1/4
+overlapThreshFactor <- 0.25
+
+GoodDatCrop  <- CropYieldDatFormatted$GoodDat
+ProxyDatCrop <- CropYieldDatFormatted$ProxyDat
+rho0Crop     <- 0.9 * spearman_to_copula_rho(cor(GoodDatCrop[[proxyVarCrop]], ProxyDatCrop[[proxyVarCrop]], method = "spearman"))
+trueThetaCrop <- as.numeric(quantile(GoodDatCrop[[proxyVarCrop]], qCrop))
+
+nTargVecCrop <- c(nTargTotCrop * BurnFrac, rep(nTargTotCrop * (1 - BurnFrac) / KPostBurn, KPostBurn))
+cVecCrop     <- nTargVecCrop / sum(nTargVecCrop)
+
+PTDRunLocalCrop <- function(ProxyDatInp,GoodDatInp,WeightsInp,alphaInp,PiMat=NULL,WSparsityTheta=NULL){
+  weighted_PTD_quantile(ProxyDat = ProxyDatInp[[proxyVarCrop]],GoodDat = GoodDatInp[[proxyVarCrop]],
+                         InputWeights = WeightsInp,q = qCrop,alpha = alphaInp,TuningScheme = "OptDiagonal",
+                         PiMat = PiMat,WSparsityTheta = WSparsityTheta)
+}
+quantileArgsCrop <- list(q = qCrop, proxyVar = proxyVarCrop, rho0PrespecInp = rho0Crop)
+
+set.seed(31)
+CropYieldQ95SuiteSims <- Run2PhaseQuantileStrategySuite(NP1 = NP1Crop, nTargVecInp = nTargVecCrop, cVecInp = cVecCrop, nSim = 1000, GoodDatAllInp = GoodDatCrop, ProxyDatAllInp = ProxyDatCrop, PTDRunLocal = PTDRunLocalCrop, quantileEstimationInputArgs = quantileArgsCrop, alphaInp2 = 0.1, overlapThreshFactor = overlapThreshFactor)
+
+save(CropYieldQ95SuiteSims, trueThetaCrop, qCrop, nTargTotCrop, proxyVarCrop, rho0Crop,
+     file = paste0(SimFolderSave,"CropYieldQ95SuiteSims.RData"))
+```
+
+## Tree Cover (q = 0.75)
+
+```{r}
+qTree        <- 0.75
+nTargTotTree <- 1000
+proxyVarTree <- "Treecover"
+NP1Tree      <- 10000
+# KPostBurn, BurnFrac, overlapThreshFactor unchanged from the Crop Yield section above
+
+GoodDatTree  <- TreecoverFormatted$GoodDat
+ProxyDatTree <- TreecoverFormatted$ProxyDat
+rho0Tree     <- 0.9 * spearman_to_copula_rho(cor(GoodDatTree[[proxyVarTree]], ProxyDatTree[[proxyVarTree]], method = "spearman"))
+trueThetaTree <- as.numeric(quantile(GoodDatTree[[proxyVarTree]], qTree))
+
+nTargVecTree <- c(nTargTotTree * BurnFrac, rep(nTargTotTree * (1 - BurnFrac) / KPostBurn, KPostBurn))
+cVecTree     <- nTargVecTree / sum(nTargVecTree)
+
+PTDRunLocalTree <- function(ProxyDatInp,GoodDatInp,WeightsInp,alphaInp,PiMat=NULL,WSparsityTheta=NULL){
+  weighted_PTD_quantile(ProxyDat = ProxyDatInp[[proxyVarTree]],GoodDat = GoodDatInp[[proxyVarTree]],
+                         InputWeights = WeightsInp,q = qTree,alpha = alphaInp,TuningScheme = "OptDiagonal",
+                         PiMat = PiMat,WSparsityTheta = WSparsityTheta)
+}
+quantileArgsTree <- list(q = qTree, proxyVar = proxyVarTree, rho0PrespecInp = rho0Tree)
+
+set.seed(32)
+TreecoverQ75SuiteSims <- Run2PhaseQuantileStrategySuite(NP1 = NP1Tree, nTargVecInp = nTargVecTree, cVecInp = cVecTree, nSim = 1000, GoodDatAllInp = GoodDatTree, ProxyDatAllInp = ProxyDatTree,  PTDRunLocal = PTDRunLocalTree, quantileEstimationInputArgs = quantileArgsTree, alphaInp2 = 0.1, overlapThreshFactor = overlapThreshFactor)
+
+save(TreecoverQ75SuiteSims, trueThetaTree, qTree, nTargTotTree, proxyVarTree, rho0Tree,
+     file = paste0(SimFolderSave,"TreecoverQ75SuiteSims.RData"))
+```

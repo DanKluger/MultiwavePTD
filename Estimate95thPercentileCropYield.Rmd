@@ -1,0 +1,170 @@
+---
+title: "Crop Yield 95th Percentile (Figure 2, main text)"
+author: "Dan Kluger"
+date: "`r Sys.Date()`"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+Main-text version of the crop yield Q95 experiment: 5 arms, all sharing the same Phase 1 sample
+within each replicate:
+
+(a) Classical, uniform Phase 2 sampling
+(b) PTD, uniform Phase 2 sampling
+(c) Multiwave PTD (K=6, uniform wave 1, kNN waves 2-6, no revisit)
+(d) Multiwave PTD (K=6, uniform wave 1, kNN waves 2-6, revisit allowed -- our method)
+(e) Multiwave PTD (K=6, copula wave 1, fitted-copula waves 2-6, revisit allowed -- our
+quantile-specific method)
+
+(a) and (b) come for free from one uniform-sampling fit (`CIsClassical`/`CIsPTD`). (d) and (e) go
+through the shared `RunPhase2Multiwave`, with a PiMat-based final refit (same convention used
+everywhere else for genuinely multiwave quantile estimation). (c) goes through
+`Phase2RunWaveNoRevisit`/`ExtractWCurrNoRevisit` (`NoRevisitArchitecture.R`), paired against (d)
+to show whether revisiting earlier Phase-1 units helps.
+
+```{r}
+source("helper_function.R")
+source("TwoPhaseSamplingArchitecture.R")
+source("ActiveSamplingStrategies.R")
+source("NoRevisitArchitecture.R")
+source("WeightedPTDImplementations/weightedPTDquantile.R")
+```
+
+```{r}
+load("Processed_Datasets/CropYieldZim24.RData")
+dir.create("SimulationResults", showWarnings = FALSE)
+SimFolderSave <- paste0(getwd(),"/SimulationResults/")
+```
+
+## Experiment setup
+
+```{r}
+q        <- 0.95
+nTargTot <- 500
+proxyVar <- "Yield"
+NP1      <- 10000
+KPostBurn <- 5                       # 5 post-burn waves + 1 burn wave = K=6
+BurnFrac <- 1/4
+overlapThreshFactor <- 0.25
+
+GoodDatAll  <- CropYieldDatFormatted$GoodDat
+ProxyDatAll <- CropYieldDatFormatted$ProxyDat
+
+spearman_to_copula_rho <- function(rho_s){
+  return(2 * sin(pi / 6 * rho_s))
+}
+ActualSpearmanCorr <- spearman_to_copula_rho(cor(GoodDatAll[[proxyVar]], ProxyDatAll[[proxyVar]], method = "spearman"))
+rho0 <- 0.9 * ActualSpearmanCorr
+trueTheta <- as.numeric(quantile(GoodDatAll[[proxyVar]], q))
+
+nTargVec <- c(nTargTot * BurnFrac, rep(nTargTot * (1 - BurnFrac) / KPostBurn, KPostBurn))
+cVec     <- nTargVec / sum(nTargVec)
+
+PTDRunLocalCropYield <- function(ProxyDatInp,GoodDatInp,WeightsInp,alphaInp,PiMat=NULL,WSparsityTheta=NULL){
+  weighted_PTD_quantile(ProxyDat = ProxyDatInp[[proxyVar]],GoodDat = GoodDatInp[[proxyVar]], InputWeights = WeightsInp,q = q,alpha = alphaInp,TuningScheme = "OptDiagonal", PiMat = PiMat,WSparsityTheta = WSparsityTheta)
+}
+
+quantileArgs <- list(q = q, proxyVar = proxyVar, rho0PrespecInp = rho0)
+```
+
+## No-revisit helper function
+
+```{r}
+# No-revisit analog of RunPhase2Multiwave, for the one uniform-first-wave post-burn
+# strategy this main-text version needs a no-revisit comparison for (kNN). Returns the
+# same list(datObs, WFinal, lastWaveFit) shape as RunPhase2Multiwave.
+RunPhase2MultiwaveNoRevisitQuantile <- function(P1Dat, nTargVecInp, waveOf, postBurnStrategy, PTDRunLocal,rho0PrespecInp, overlapThreshFactor = 0.25, alphaInp2 = 0.1){
+  P2StrategyVec <- c("uniform", rep(postBurnStrategy, length(nTargVecInp) - 1))
+  argsStrategyCurr <- list(rho0Prespecified = rho0PrespecInp)
+  P2WcurrDat <- P1Dat
+
+  for(k in seq_along(nTargVecInp)){
+    P2WcurrDat <- Phase2RunWaveNoRevisit(DatObsInp = P2WcurrDat$datObs, GoodDatUnobsInp = P2WcurrDat$GoodDatUnobs, nTarg = nTargVecInp[k], waveOf = waveOf, waveNum = k, strategy = P2StrategyVec[k], argsStrategy = argsStrategyCurr, overlapThreshFactor = overlapThreshFactor, proxyVar = proxyVar)
+    #IPW rather than MIPW type weight, rescaled to E[W]=1 over the full N-unit population
+    WCurrWave <- ExtractWCurrNoRevisit(DatObsCurrInp2 = P2WcurrDat$datObs, waveOf = waveOf)
+
+    FitWaveCurr <- PTDRunLocal(ProxyDatInp = P2WcurrDat$datObs$ProxyDat, GoodDatInp = P2WcurrDat$datObs$GoodDat, WeightsInp = WCurrWave, alphaInp = alphaInp2)
+
+    argsStrategyCurr$DiffInfluenceCalib <- FitWaveCurr$datForLabelingRule$DiffInfluenceCalib
+    argsStrategyCurr$WCurrWave <- WCurrWave
+    argsStrategyCurr$q <- FitWaveCurr$datForLabelingRule$q
+    argsStrategyCurr$thetaPTDestCurr <- FitWaveCurr$datForLabelingRule$thetaPTDestCurr
+    argsStrategyCurr$gammaHatAll <- FitWaveCurr$datForLabelingRule$gammaHatAll
+    argsStrategyCurr$lambdaPrev <- FitWaveCurr$datForLabelingRule$lambdaTuned
+  }
+
+  return(list(datObs = P2WcurrDat$datObs, WFinal = WCurrWave, lastWaveFit = FitWaveCurr))
+}
+```
+
+## Function to crop yield quantile estimation simulations 
+
+```{r}
+# Runs nSim replicates of all 5 arms, each replicate sharing one Phase 1 draw 
+Run2PhaseCropYieldSims <- function(NP1, nTargVecInp, cVecInp, nSim, GoodDatAllInp, ProxyDatAllInp, PTDRunLocal, quantileEstimationInputArgs, alphaInp2 = 0.1, overlapThreshFactor = 0.25){
+
+  mkMat <- function(){
+    m <- matrix(NA, nrow = nSim, ncol = 3); colnames(m) <- c("Estimate","CI_lb","CI_ub"); m
+  }
+
+  CIsClassicalUniform <- mkMat(); CIsPTDUniform <- mkMat(); nLabelUniform <- rep(NA, nSim)
+  CIsKNNNoRevisit  <- mkMat(); nLabelKNNNoRevisit  <- rep(NA, nSim)
+  CIsKNNRevisit    <- mkMat(); nLabelKNNRevisit    <- rep(NA, nSim)
+  CIsCopFittedCop  <- mkMat(); nLabelCopFittedCop  <- rep(NA, nSim)
+
+  rho0PrespecInp <- quantileEstimationInputArgs$rho0PrespecInp
+
+  StartTime <- proc.time()[3]
+  for(i in 1:nSim){
+
+    if((i %% 100) == 1){
+      print(paste0("Simulation ",i," out of ",nSim,".  Time elapsed = ",(proc.time()[3]-StartTime)/60," minutes"))
+    }
+
+    P1Dat <- Phase1Sampling(GoodDatAll = GoodDatAllInp, ProxyDatAll = ProxyDatAllInp, N = NP1)
+
+    ## (a)/(b) Classical + PTD, uniform sampling, full budget (K=1)
+    BaseP2 <- RunPhase2Multiwave(P1Dat = P1Dat, nTargVecInp = sum(nTargVecInp), cVecInp = 1,P2StrategyVec = "uniform", PTDRunLocal = PTDRunLocal, ParamOfInterest = NULL,alphaInp2 = alphaInp2, quantileEstimationInputArgs = quantileEstimationInputArgs, overlapThreshFactor = overlapThreshFactor)
+    CIsClassicalUniform[i,] <- BaseP2$lastWaveFit$CIsClassical
+    CIsPTDUniform[i,] <- BaseP2$lastWaveFit$CIsPTD
+    nLabelUniform[i] <- sum(complete.cases(BaseP2$datObs$GoodDat))
+
+    ## (d) Unif -> kNN, revisit allowed
+    P2KNNRevisit <- RunPhase2Multiwave(P1Dat = P1Dat, nTargVecInp = nTargVecInp, cVecInp = cVecInp, P2StrategyVec = c("uniform", rep("ActiveKNNUntunedPTD", KPostBurn)), PTDRunLocal = PTDRunLocal, ParamOfInterest = NULL, alphaInp2 = alphaInp2, quantileEstimationInputArgs = quantileEstimationInputArgs, overlapThreshFactor = overlapThreshFactor)
+    FitKNNRevisit <- PTDRunLocal(ProxyDatInp = P2KNNRevisit$datObs$ProxyDat, GoodDatInp = P2KNNRevisit$datObs$GoodDat, WeightsInp = P2KNNRevisit$WFinal, alphaInp = alphaInp2, PiMat = P2KNNRevisit$datObs$Pi)
+    CIsKNNRevisit[i,] <- FitKNNRevisit$CIsPTD
+    nLabelKNNRevisit[i] <- sum(complete.cases(P2KNNRevisit$datObs$GoodDat))
+
+    ## (e) Copula -> fitted copula, revisit allowed
+    P2CopFittedCop <- RunPhase2Multiwave(P1Dat = P1Dat, nTargVecInp = nTargVecInp, cVecInp = cVecInp, P2StrategyVec = c("GaussianBivariateCopula", rep("FittedCopulaActivePTD", KPostBurn)), PTDRunLocal = PTDRunLocal, ParamOfInterest = NULL, alphaInp2 = alphaInp2, quantileEstimationInputArgs = quantileEstimationInputArgs, overlapThreshFactor = overlapThreshFactor)
+    FitCopFittedCop <- PTDRunLocal(ProxyDatInp = P2CopFittedCop$datObs$ProxyDat, GoodDatInp = P2CopFittedCop$datObs$GoodDat, WeightsInp = P2CopFittedCop$WFinal, alphaInp = alphaInp2, PiMat = P2CopFittedCop$datObs$Pi)
+    CIsCopFittedCop[i,] <- FitCopFittedCop$CIsPTD
+    nLabelCopFittedCop[i] <- sum(complete.cases(P2CopFittedCop$datObs$GoodDat))
+
+    ## (c) no-revisit counterpart of (d)
+    waveOf <- AssignNoRevisitBatches(N = NP1, nTargVec = nTargVecInp)
+
+    P2KNNNoRevisit <- RunPhase2MultiwaveNoRevisitQuantile(P1Dat = P1Dat, nTargVecInp = nTargVecInp, waveOf = waveOf, postBurnStrategy = "ActiveKNNUntunedPTD", PTDRunLocal = PTDRunLocal, rho0PrespecInp = rho0PrespecInp, overlapThreshFactor = overlapThreshFactor, alphaInp2 = alphaInp2)
+    FitKNNNoRevisit <- PTDRunLocal(ProxyDatInp = P2KNNNoRevisit$datObs$ProxyDat, GoodDatInp = P2KNNNoRevisit$datObs$GoodDat, WeightsInp = P2KNNNoRevisit$WFinal, alphaInp = alphaInp2, PiMat = P2KNNNoRevisit$datObs$Pi)
+    CIsKNNNoRevisit[i,] <- FitKNNNoRevisit$CIsPTD
+    nLabelKNNNoRevisit[i] <- sum(complete.cases(P2KNNNoRevisit$datObs$GoodDat))
+  }
+
+ return( list(CIsClassicalUniform = CIsClassicalUniform, CIsPTDUniform = CIsPTDUniform, nLabelUniform = nLabelUniform,
+       CIsKNNNoRevisit = CIsKNNNoRevisit, nLabelKNNNoRevisit = nLabelKNNNoRevisit,
+       CIsKNNRevisit = CIsKNNRevisit, nLabelKNNRevisit = nLabelKNNRevisit,
+       CIsCopFittedCop = CIsCopFittedCop, nLabelCopFittedCop = nLabelCopFittedCop))
+}
+```
+
+## Run
+
+```{r}
+set.seed(21)
+CropYieldQ95Sims <- Run2PhaseCropYieldSims(NP1 = NP1, nTargVecInp = nTargVec, cVecInp = cVec, nSim = 1000, GoodDatAllInp = GoodDatAll, ProxyDatAllInp = ProxyDatAll, PTDRunLocal = PTDRunLocalCropYield, quantileEstimationInputArgs = quantileArgs, alphaInp2 = 0.1, overlapThreshFactor = overlapThreshFactor)
+
+save(CropYieldQ95Sims, trueTheta, q, nTargTot, proxyVar, rho0, file = paste0(SimFolderSave,"CropYieldQ95Sims.RData"))
+```

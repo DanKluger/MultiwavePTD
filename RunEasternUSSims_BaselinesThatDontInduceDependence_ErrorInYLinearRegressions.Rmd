@@ -1,0 +1,252 @@
+---
+title: "Eastern US Simulations with Batch Active Inference (Figure S4)"
+author: "Dan Kluger"
+date: "`r Sys.Date()`"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+Comparing Multiwave PTD with three baseline sampling approaches where the sampling scheme does not induce dependence. One of the baselines uses a single, non-uniform Phase II wave which is estimated to be optimal on historical data. In the simulations in this file, the "historical" data is data from the Western US `lon < -100` and the target population is the Eastern US `lon >= -100`. All 4 methods of the following methods are tested when the goal is to estimate a quantity describing the population of data from the Eastern US (plus a
+coupled PTD-Uniform baseline arm, for ESS-gain comparisons):
+
+1. **Multiwave PTD (kNN, K=6), uniform first wave** -- the standard method.
+2. **Pilot-and-discard** (kNN varrho, `pilotFrac=1/4`) -- `RunPhase2PilotDiscard`.
+3. **Single wave, full budget, historical (West-derived) varrho** -- the length-1
+   collapse of `RunPhase2MultiwaveHistoricalVarrhoFirstWave`.
+4. Batch active inference (Zrnic and Candes, 2024) where the uncertainty function $u(\cdot)$ is learned on the Western US data with xgboost
+   
+We test these four methods when the estimand is a linear regression coefficient in two settings. The estimand is either the (i) the regression coefficient of nightlights in the Housing price linear regression (with Housing price being the response variable and the only variable not measured in Phase I) or (ii) the regression coefficient of population in a a regression of treecover on elevation and population (with treecover being the continuous response variable and the only variable not measured in Phase I)
+
+```{r}
+source("helper_function.R")
+source("TwoPhaseSamplingArchitecture.R")
+source("ActiveSamplingStrategies.R")
+source("WeightedPTDImplementations/weightedPTD.glm.R")
+source("WeightedPTDImplementations/weightedPTDquantile.R")
+source("BatchActiveInference/BatchActiveInferenceImplementationLR.R")
+library(dplyr)
+```
+
+```{r}
+datasetPath <- paste0(getwd(),"/Processed_Datasets/DataSetsWithLatLon/")
+load(paste0(datasetPath,"TreecoverContinuousFormattedWithLatLon_ErrorInY.RData"))
+load(paste0(datasetPath,"HousingPriceFormattedWithLatLon_ErrorInY.RData"))
+```
+
+```{r}
+dir.create("SimulationResults", showWarnings = FALSE)
+SimFolderSave <- paste0(getwd(),"/SimulationResults/")
+```
+
+Function that runs suite of simulations given a input dataset. The simulations draws ONE Eastern-US
+Phase I sample per replicate and reuses it for all 4 arms considered.
+
+```{r}
+Run2PhaseEasternUSSims <- function(NP1, nTargTot, nSim,
+                                    GoodDatEastAllInp, ProxyDatEastAllInp, HistoricalVarrhoEastAllInp,
+                                    HistoricalUvecEastAllInp,
+                                    PTDRunLocal, ParamOfInterest = NULL,
+                                    BurnFrac = 0.25, KPostBurn = 5, pilotFrac = 1/4,
+                                    overlapThreshFactor = 0.25, alphaInp2 = 0.1,
+                                    quantileEstimationInputArgs = NULL,OutcomeVarName=NULL){
+
+  CIsPTDUniform       <- matrix(NA, nrow = nSim, ncol = 3, dimnames = list(NULL, c("Estimate","CI_lb","CI_ub")))
+  CIsMultiwavePTD     <- CIsPTDUniform
+  CIsPilotDiscard     <- CIsPTDUniform
+  CIsHistoricalVarrho <- CIsPTDUniform
+  CIsBatchActiveHist  <- CIsPTDUniform
+
+  nLabelUniform           <- rep(NA, nSim)
+  nLabelMultiwavePTD      <- rep(NA, nSim)
+  nLabelPilotDiscard      <- rep(NA, nSim)
+  nLabelHistoricalVarrho  <- rep(NA, nSim)
+  nLabelBatchActiveHist <- rep(NA, nSim)
+
+  P2Params <- BurnUniformThenSingleStrategy(nTargTot = nTargTot, BurnFrac = BurnFrac,
+                                             KPostBrun = KPostBurn, StrategyPostBurn = "ActiveKNNUntunedPTD")
+
+  StartTime <- proc.time()[3]
+  for(i in 1:nSim){
+
+    if((i %% 100) == 1){
+      print(paste0("Simulation ", i, " out of ", nSim, ".  Time elapsed = ", (proc.time()[3]-StartTime)/60, " minutes"))
+    }
+
+    ###### One shared East-only Phase 1 draw per replicate, used by ALL 4 arms ######
+    P1Combined <- Phase1SamplingTargetWithHistoricalVarrho(GoodDatTargetAll = GoodDatEastAllInp,
+                                                             ProxyDatTargetAll = ProxyDatEastAllInp,
+                                                             HistoricalVarrhoOnAllTargSamples = HistoricalVarrhoEastAllInp,HistoricalUVecAllTargSamplesBatchActive = HistoricalUvecEastAllInp, N = NP1)
+
+    ###### Coupled PTD-Uniform baseline, full budget, SAME draw ######
+    BaseP2 <- RunPhase2Multiwave(P1Dat = P1Combined, nTargVecInp = nTargTot, cVecInp = 1, P2StrategyVec = "uniform", PTDRunLocal = PTDRunLocal, ParamOfInterest = ParamOfInterest, alphaInp2 = alphaInp2, quantileEstimationInputArgs = quantileEstimationInputArgs, overlapThreshFactor = overlapThreshFactor)
+    CIsPTDUniform[i,] <- ExtractPOI(BaseP2$lastWaveFit$CIsPTD, POI = ParamOfInterest)
+    nLabelUniform[i] <- sum(complete.cases(BaseP2$datObs$GoodDat))
+
+    ###### Method 1: standard Multiwave PTD (kNN, K=6), uniform first wave ######
+    M1 <- RunPhase2Multiwave(P1Dat = P1Combined, nTargVecInp = P2Params$nTargVec, cVecInp = P2Params$cVec,P2StrategyVec = P2Params$P2StrategiesVec, PTDRunLocal = PTDRunLocal,ParamOfInterest = ParamOfInterest, alphaInp2 = alphaInp2, quantileEstimationInputArgs = quantileEstimationInputArgs, overlapThreshFactor = overlapThreshFactor)
+    if(!is.null(quantileEstimationInputArgs)){
+      # PiMat-based final sparsity refit, same convention as Run2PhaseMultiWaveSims's quantile path for
+      FitFinalM1 <- PTDRunLocal(ProxyDatInp = M1$datObs$ProxyDat, GoodDatInp = M1$datObs$GoodDat,WeightsInp = M1$WFinal, alphaInp = alphaInp2, PiMat = M1$datObs$Pi)
+      CIsMultiwavePTD[i,] <- ExtractPOI(FitFinalM1$CIsPTD, POI = ParamOfInterest)
+    } else {
+      CIsMultiwavePTD[i,] <- ExtractPOI(M1$lastWaveFit$CIsPTD, POI = ParamOfInterest)
+    }
+    nLabelMultiwavePTD[i] <- sum(complete.cases(M1$datObs$GoodDat))
+
+    ###### Method 2: Pilot-and-discard (kNN varrho), SAME P1Combined draw ######
+    #Final wave is always K=1, so no PiMat refit needed (mathematically MIPW and WIPW are the same).
+    PD <- RunPhase2PilotDiscard(P1CombinedInp = P1Combined, nTargTot = nTargTot, pilotFrac = pilotFrac,
+                                 PTDRunLocal = PTDRunLocal, ParamOfInterest = ParamOfInterest, alphaInp2 = alphaInp2,varrhoStrategy = "ActiveKNNUntunedPTD", overlapThreshFactor = overlapThreshFactor)
+    CIsPilotDiscard[i,] <- ExtractPOI(PD$lastWaveFit$CIsPTD, POI = ParamOfInterest)
+    nLabelPilotDiscard[i] <- sum(complete.cases(PD$datObs$GoodDat)) + PD$nPilot
+
+    ###### Method 3: single wave, full budget, historical (West-derived) varrho ######
+    #Also K=1 (since cVecInp=1 and nTargVecInp=nTargTot), no PiMat refit needed.
+    M3 <- RunPhase2MultiwaveHistoricalVarrhoFirstWave(P1Dat = P1Combined, nTargVecInp = nTargTot, cVecInp = 1,PTDRunLocal = PTDRunLocal, ParamOfInterest = ParamOfInterest,alphaInp2 = alphaInp2, overlapThreshFactor = overlapThreshFactor,quantileEstimationInputArgs = quantileEstimationInputArgs)
+    CIsHistoricalVarrho[i,] <- ExtractPOI(M3$lastWaveFit$CIsPTD, POI = ParamOfInterest)
+    nLabelHistoricalVarrho[i] <- sum(complete.cases(M3$datObs$GoodDat))
+    
+    
+    ###### Method 4: Batch active inference ######
+    GoodDatForPhaseISamps <- P1Combined$GoodDatUnobs
+    YhatP1 <- P1Combined$datObs$ProxyDat[[OutcomeVarName]]
+    YP1_unobs <- GoodDatForPhaseISamps[[OutcomeVarName]]
+    GoodDatForPhaseISampsNoOutcome <- GoodDatForPhaseISamps
+    GoodDatForPhaseISampsNoOutcome[[OutcomeVarName]] <- NULL
+    XmatTargFormatted <- cbind(rep(1,nrow(GoodDatForPhaseISampsNoOutcome)),as.matrix(GoodDatForPhaseISampsNoOutcome))
+    colnames(XmatTargFormatted)[1] <- "Intercept"
+    
+    RunBatchActiveInf <- BatchActiveLinearReg(XmatTarg = XmatTargFormatted,YTarg = YP1_unobs,YhatTarg = YhatP1,
+                         uVecTarg = P1Combined$HistoricalUVecBatchActive,
+                         nb = nTargTot,
+                         alpha=alphaInp2)
+    CIsBatchActiveHist[i,] <- RunBatchActiveInf$CIsAndEsts[ParamOfInterest,]
+    nLabelBatchActiveHist[i] <- RunBatchActiveInf$nLabelled
+    
+  }
+
+  list(CIsPTDUniform = CIsPTDUniform, nLabelUniform = nLabelUniform,
+       CIsMultiwavePTD = CIsMultiwavePTD, nLabelMultiwavePTD = nLabelMultiwavePTD,
+       CIsPilotDiscard = CIsPilotDiscard, nLabelPilotDiscard = nLabelPilotDiscard,
+       CIsHistoricalVarrho = CIsHistoricalVarrho, nLabelHistoricalVarrho = nLabelHistoricalVarrho,
+       CIsBatchActiveHist=CIsBatchActiveHist,nLabelBatchActiveHist=nLabelBatchActiveHist)
+}
+```
+
+## Experiment setup
+
+East/West splits (`lon >= -100` = East, `lon < -100` = West), `PTDRunLocal` functions, and
+ground truth computed on the EAST-ONLY population (Phase 1 only ever draws from East here,
+so the quantity these CIs target is the Eastern subpopulation's own coefficient/quantile,
+not the full nationwide value).
+
+```{r}
+#Housing Price (linear)
+idxWestHousing <- HousingPriceFormattedErrorInY$lon < -100
+GoodDatWestHousing  <- HousingPriceFormattedErrorInY$GoodDat[idxWestHousing, ]
+ProxyDatWestHousing <- HousingPriceFormattedErrorInY$ProxyDat[idxWestHousing, ]
+GoodDatEastHousing  <- HousingPriceFormattedErrorInY$GoodDat[!idxWestHousing, ]
+ProxyDatEastHousing <- HousingPriceFormattedErrorInY$ProxyDat[!idxWestHousing, ]
+
+XmatWestHousing <- cbind(rep(1,nrow(GoodDatWestHousing)),as.matrix(GoodDatWestHousing %>% mutate(HousingPrice=NULL)))
+colnames(XmatWestHousing)[1] <- "Intercept"
+XmatEastHousing <- cbind(rep(1,nrow(GoodDatEastHousing)),as.matrix(GoodDatEastHousing  %>% mutate(HousingPrice=NULL)))
+colnames(XmatEastHousing)[1] <- "Intercept"
+
+PTDRunLocalHousingPriceLR <- function(ProxyDatInp,GoodDatInp,WeightsInp,alphaInp){
+   weighted_PTD_glm(ProxyDat = ProxyDatInp,GoodDat = GoodDatInp,InputWeights = WeightsInp,OutcomeVarName = "HousingPrice",RegType = "linear",alpha = alphaInp,TuningScheme = "OptDiagonal")
+}
+
+trueCoeffNightlightsEast <- lm(HousingPrice ~ ., data = GoodDatEastHousing)$coefficients["Nightlights"]
+```
+
+```{r}
+#Treecover (linear)
+idxWestTreecover <- TreecoverContinuousFormatted$lon < -100
+GoodDatWestTreecover  <- TreecoverContinuousFormatted$GoodDat[idxWestTreecover, ]
+ProxyDatWestTreecover<- TreecoverContinuousFormatted$ProxyDat[idxWestTreecover, ]
+GoodDatEastTreecover  <- TreecoverContinuousFormatted$GoodDat[!idxWestTreecover, ]
+ProxyDatEastTreecover <- TreecoverContinuousFormatted$ProxyDat[!idxWestTreecover, ]
+
+XmatWestTreecover <- cbind(rep(1,nrow(GoodDatWestTreecover)),as.matrix(GoodDatWestTreecover  %>% mutate(Treecover=NULL)))
+colnames(XmatWestTreecover)[1] <- "Intercept"
+XmatEastTreecover <- cbind(rep(1,nrow(GoodDatEastTreecover)),as.matrix(GoodDatEastTreecover %>% mutate(Treecover=NULL)))
+colnames(XmatEastTreecover)[1] <- "Intercept"
+
+PTDRunLocalTreecoverLinearReg <- function(ProxyDatInp,GoodDatInp,WeightsInp,alphaInp){
+   suppressWarnings(weighted_PTD_glm(ProxyDat = ProxyDatInp,GoodDat = GoodDatInp,InputWeights = WeightsInp,OutcomeVarName = "Treecover",RegType = "linear",alpha = alphaInp,TuningScheme = "OptDiagonal"))
+}
+
+trueCoeffPopEast <- lm(Treecover ~ ., data = GoodDatEastTreecover)$coefficients["Population"]
+```
+
+
+## Historical (West-derived) varrho, computed once per experiment
+
+```{r}
+set.seed(71)
+HistoricalVarrhoHousing <- EstimateHistoricalVarrho(GoodDatHistoricalInp = GoodDatWestHousing, ProxyDatHistoricalInp = ProxyDatWestHousing,ProxyDatTargetAllInp = ProxyDatEastHousing, PTDRunLocal = PTDRunLocalHousingPriceLR,ParamOfInterest = "Nightlights")
+
+HistoricalVarrhoTreecover <- EstimateHistoricalVarrho(GoodDatHistoricalInp = GoodDatWestTreecover, ProxyDatHistoricalInp = ProxyDatWestTreecover, ProxyDatTargetAllInp = ProxyDatEastTreecover, PTDRunLocal = PTDRunLocalTreecoverLinearReg, ParamOfInterest = "Population")
+
+#Batch active inference using historical data (caclulate uncertainty scores)
+
+
+HistoricaluVecAllHousing <- EstimateUvecAll(YHistorical = GoodDatWestHousing$HousingPrice,
+                                            YhatHistorical = ProxyDatWestHousing$HousingPrice,
+                                            XHistorical = XmatWestHousing,
+                                            YhatTarg = ProxyDatEastHousing$HousingPrice,
+                                            XTarg = XmatEastHousing,
+                                            ParamOfInterest = "Nightlights")
+
+HistoricaluVecAllTreecover <- EstimateUvecAll(YHistorical = GoodDatWestTreecover$Treecover,
+                                            YhatHistorical = ProxyDatWestTreecover$Treecover,
+                                            XHistorical = XmatWestTreecover,
+                                            YhatTarg = ProxyDatEastTreecover$Treecover,
+                                            XTarg = XmatEastTreecover,
+                                            ParamOfInterest = "Population")
+```
+
+## Housing Price (error-in-response)
+
+```{r}
+set.seed(81)
+HousingPriceSims_EasternUS <- Run2PhaseEasternUSSims(NP1 = 10000, nTargTot = 1000, nSim = 1000,GoodDatEastAllInp = GoodDatEastHousing, ProxyDatEastAllInp = ProxyDatEastHousing,HistoricalVarrhoEastAllInp = HistoricalVarrhoHousing,HistoricalUvecEastAllInp = HistoricaluVecAllHousing, PTDRunLocal = PTDRunLocalHousingPriceLR, ParamOfInterest = "Nightlights", BurnFrac = 0.25, KPostBurn = 5, pilotFrac = 1/4, overlapThreshFactor = 0.25,OutcomeVarName = "HousingPrice")
+
+save(HousingPriceSims_EasternUS, trueCoeffNightlightsEast, file = paste0(SimFolderSave,"HousingPriceSims_EasternUS_ErrorInY.RData"))
+```
+
+## Tree Cover (error-in-response)
+
+```{r}
+set.seed(82)
+TreecoverRegSims_EasternUS <- Run2PhaseEasternUSSims(NP1 = 10000, nTargTot = 1000, nSim = 1000, GoodDatEastAllInp = GoodDatEastTreecover, ProxyDatEastAllInp = ProxyDatEastTreecover, HistoricalVarrhoEastAllInp = HistoricalVarrhoTreecover,HistoricalUvecEastAllInp = HistoricaluVecAllTreecover, PTDRunLocal = PTDRunLocalTreecoverLinearReg, ParamOfInterest = "Population", BurnFrac = 0.25, KPostBurn = 5, pilotFrac = 1/4, overlapThreshFactor = 0.25,OutcomeVarName = "Treecover")
+
+save(TreecoverRegSims_EasternUS, trueCoeffPopEast, file = paste0(SimFolderSave,"TreecoverRegSims_EasternUS_ErrorInY.RData"))
+```
+
+```{r}
+
+#Sanity Check Coverage (Housing)
+mean((HousingPriceSims_EasternUS$CIsBatchActiveHist[,'CI_ub'] > trueCoeffNightlightsEast) & (HousingPriceSims_EasternUS$CIsBatchActiveHist[,'CI_lb'] < trueCoeffNightlightsEast))
+
+mean((HousingPriceSims_EasternUS$CIsHistoricalVarrho[,'CI_ub'] > trueCoeffNightlightsEast) & (HousingPriceSims_EasternUS$CIsHistoricalVarrho[,'CI_lb'] < trueCoeffNightlightsEast))
+
+mean((HousingPriceSims_EasternUS$CIsPilotDiscard[,'CI_ub'] > trueCoeffNightlightsEast) & (HousingPriceSims_EasternUS$CIsPilotDiscard[,'CI_lb'] < trueCoeffNightlightsEast))
+
+mean((HousingPriceSims_EasternUS$CIsMultiwavePTD[,'CI_ub'] > trueCoeffNightlightsEast) & (HousingPriceSims_EasternUS$CIsMultiwavePTD[,'CI_lb'] < trueCoeffNightlightsEast))
+
+#Sanity Check Coverage (Treecover)
+mean((TreecoverRegSims_EasternUS$CIsBatchActiveHist[,'CI_ub'] > trueCoeffPopEast) & (TreecoverRegSims_EasternUS$CIsBatchActiveHist[,'CI_lb'] < trueCoeffPopEast))
+
+mean((TreecoverRegSims_EasternUS$CIsHistoricalVarrho[,'CI_ub'] > trueCoeffPopEast) & (TreecoverRegSims_EasternUS$CIsHistoricalVarrho[,'CI_lb'] < trueCoeffPopEast))
+
+mean((TreecoverRegSims_EasternUS$CIsPilotDiscard[,'CI_ub'] > trueCoeffPopEast) & (TreecoverRegSims_EasternUS$CIsPilotDiscard[,'CI_lb'] < trueCoeffPopEast))
+
+mean((TreecoverRegSims_EasternUS$CIsMultiwavePTD[,'CI_ub'] > trueCoeffPopEast) & (TreecoverRegSims_EasternUS$CIsMultiwavePTD[,'CI_lb'] < trueCoeffPopEast))
+
+```
+

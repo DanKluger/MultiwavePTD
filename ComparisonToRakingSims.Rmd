@@ -1,0 +1,177 @@
+---
+title: "Comparison to Generalized Raking (Figure S2)"
+author: "Dan Kluger"
+date: "`r Sys.Date()`"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+Compares Multiwave PTD against generalized raking at K=6, for the 4 GLM-coefficient
+experiments (Housing, Forested, AlphaFold, Synthetic). In each simulation differen raking and multiwave PTD estimators are computed using the same Phase I and Phase II sample (the Phase II sample is collected based on the approximate greedy optimal approach for Multiwave PTD considered throughout the paper)
+
+Uniform-baseline arm: just Classical and PTD (diagonal tuning) -- `CIsClassicalUniform`/
+`CIsPTDUniform`, no raking on the uniform arm (`computeRakingUniform` defaults to `FALSE`).
+
+Active/multiwave arm: 4 estimators, all fit on the SAME labelled Phase-2 dataset within
+each replicate -- PTD with diagonal tuning (`CIsActivePTD`), PTD with full (non-diagonal)
+tuning (`CIsActivePTDFullOptimal`), survey raking (`CIsRakingSurveyActive`), and theory
+raking (`CIsRakingTheoryActive`). The full-tuning refit changes only the FINAL estimator,
+not the sampling design that generated the labelled data.
+
+In this RMarkdown file gamma0 terms are used to select the raking variables (the raking variables are set to the components of the proxy data influence function: $H_{\gamma_0}^{-1} \dot{l}_{\gamma_0}(\tilde{X})$.
+
+```{r}
+source("helper_function.R")
+source("TwoPhaseSamplingArchitecture.R")
+source("ActiveSamplingStrategies.R")
+source("GeneralizedRaking.R")
+source("WeightedPTDImplementations/weightedPTD.glm.R")
+library(dplyr)
+```
+
+```{r}
+datasetPath <- paste0(getwd(),"/Processed_Datasets/")
+load(paste0(datasetPath,"HousingPrice.RData"))
+load(paste0(datasetPath,"Treecover.RData"))
+load(paste0(datasetPath,"AlphaFold.RData"))
+```
+
+```{r}
+#Additional dataset processing
+AlphaFoldFormatted$GoodDat <- AlphaFoldFormatted$GoodDat %>% mutate(Interaction=`ubiq:acet_interaction`) %>% mutate(`ubiq:acet_interaction`=NULL)
+AlphaFoldFormatted$ProxyDat <- AlphaFoldFormatted$ProxyDat %>% mutate(Interaction=`ubiq:acet_interaction`) %>% mutate(`ubiq:acet_interaction`=NULL)
+
+ForestCoverFormatted <- TreecoverFormatted
+ForestCoverFormatted$GoodDat <- TreecoverFormatted$GoodDat %>% mutate(Forested=I(Treecover>10)) %>% mutate(Treecover=NULL)
+ForestCoverFormatted$ProxyDat <- TreecoverFormatted$ProxyDat %>% mutate(Forested=I(Treecover>10)) %>% mutate(Treecover=NULL)
+```
+
+```{r}
+dir.create("SimulationResults", showWarnings = FALSE)
+SimFolderSave <- paste0(getwd(),"/SimulationResults/")
+```
+
+## Experiment setup
+
+
+
+```{r}
+#Housing Price Linear Regression example
+PTDRunLocalHousingPriceLR <- function(ProxyDatInp,GoodDatInp,WeightsInp,alphaInp,TuningScheme="OptDiagonal"){
+   weighted_PTD_glm(ProxyDat = ProxyDatInp,GoodDat = GoodDatInp,InputWeights = WeightsInp,OutcomeVarName = "HousingPrice",RegType = "linear",alpha = alphaInp,TuningScheme = TuningScheme)
+}
+
+StrataHousing <- selectStrata(ProxyDatInp = HousingPriceFormatted$ProxyDat,varsForStratif = c("Nightlights","HousingPrice"),nStratVar = c(5,3))
+gamma0Housing <- lm(HousingPrice ~ ., data = HousingPriceFormatted$ProxyDat)$coefficients
+```
+
+```{r}
+#Forested Logistic Regression example
+PTDRunLocalForestedLogisticReg <- function(ProxyDatInp,GoodDatInp,WeightsInp,alphaInp,TuningScheme="OptDiagonal"){
+   suppressWarnings(weighted_PTD_glm(ProxyDat = ProxyDatInp,GoodDat = GoodDatInp,InputWeights = WeightsInp,OutcomeVarName = "Forested",RegType = "logistic",alpha = alphaInp,TuningScheme = TuningScheme))
+}
+
+StrataForested <- selectStrata(ProxyDatInp = ForestCoverFormatted$ProxyDat,varsForStratif = c("Forested","Population"),nStratVar = c(2,6))
+gamma0Forested <- glm(Forested ~ ., family = binomial(link="logit"), data = ForestCoverFormatted$ProxyDat)$coefficients
+```
+
+```{r}
+#Alpha-Fold Logistic Regression example
+PTDRunLocalAlphaFoldLogisticReg <- function(ProxyDatInp,GoodDatInp,WeightsInp,alphaInp,TuningScheme="OptDiagonal"){
+   suppressWarnings(weighted_PTD_glm(ProxyDat = ProxyDatInp,GoodDat = GoodDatInp,InputWeights = WeightsInp,OutcomeVarName = "IDR",RegType = "logistic",alpha = alphaInp,TuningScheme = TuningScheme))
+}
+
+StrataAlphaFold <- selectStrata(ProxyDatInp = AlphaFoldFormatted$ProxyDat,varsForStratif = c("ubiquitinated","acetylated"),nStratVar = c(2,2))
+gamma0AlphaFold <- glm(IDR ~ ., family = binomial(link="logit"), data = AlphaFoldFormatted$ProxyDat)$coefficients
+
+#for this dataset we use Neyman only, as in the original paper
+```
+
+```{r}
+#Synthetic Linear Regression example
+set.seed(5)
+MSuper <- 3 * 10^6
+X <- rnorm(n = MSuper,mean = 0,sd = 1)
+Z <- rbinom(n = MSuper,size = 1,prob = 0.5)
+epsilonY <- rnorm(n = MSuper,mean = 0,sd = 1)+10*Z*rnorm(n = MSuper,mean = 0,sd = 1)+abs(X)*rnorm(n = MSuper,mean = 0,sd = 1)+3*Z*abs(X)*rnorm(n = MSuper,mean = 0,sd = 1)
+Y <-  X + Z + epsilonY
+LogitsTildeZUncent <- 4*Z+Y/sd(Y)+X
+PtildeZgivRest <- exp(LogitsTildeZUncent-mean(LogitsTildeZUncent))/(1+exp(LogitsTildeZUncent-mean(LogitsTildeZUncent)))
+tildeZ <- as.integer(I(runif(MSuper)< PtildeZgivRest))
+
+GoodDatFormattedSynth <- data.frame(Y,X,Z)
+ProxyDatFormattedSynth <- data.frame(Y,X,tildeZ)
+names(ProxyDatFormattedSynth) <- c("Y","X","Z")
+
+PTDRunLocalLRSynthY <- function(ProxyDatInp,GoodDatInp,WeightsInp,alphaInp,TuningScheme="OptDiagonal"){
+   weighted_PTD_glm(ProxyDat = ProxyDatInp,GoodDat = GoodDatInp,InputWeights = WeightsInp,OutcomeVarName = "Y",RegType = "linear",alpha = alphaInp,TuningScheme = TuningScheme)
+}
+
+StrataSynth <- selectStrata(ProxyDatInp = ProxyDatFormattedSynth,varsForStratif = c("Y","X","Z"),nStratVar = c(3,3,2))
+trueCoeffZSynth <- lm(Y ~., data = GoodDatFormattedSynth)$coefficients['Z']
+gamma0Synth <- lm(Y ~ ., data = ProxyDatFormattedSynth)$coefficients
+```
+
+## K=6 comparison with raking
+
+```{r}
+set.seed(11)
+#Housing Price Linear Regression example, K=6, with raking
+HousingPriceSims_Raking <- runSimsGridK_method(nTargTotInp = 1000,NP1Inp = 10000,BurnFracInp = 0.25,
+                    KPostBurnGrid = c(5),
+                    StrategyPostBurnGrid = c("NeymanUntunedPTD","ActiveKNNUntunedPTD"),
+                    GoodDatAllInp3 = HousingPriceFormatted$GoodDat,
+                    ProxyDatAllInp3 = HousingPriceFormatted$ProxyDat,
+                    StrataAllInp3 = StrataHousing,ParamOfInterestInp = "Nightlights",
+                    RunPTDFuncInp = PTDRunLocalHousingPriceLR,nSimPerSpec = 1000,
+                    computeRakingCIs = TRUE,RakingFamily = "linear",OutcomeVarName = "HousingPrice",gamma0 = gamma0Housing)
+
+save(HousingPriceSims_Raking,file = paste0(SimFolderSave,"HousingPriceSims_Raking.RData"))
+```
+
+```{r}
+set.seed(12)
+#Forested Logistic Regression example, K=6, with raking
+ForestedLogRegSims_Raking <- runSimsGridK_method(nTargTotInp = 1000,NP1Inp = 10000,BurnFracInp = 0.25,
+                    KPostBurnGrid = c(5),
+                    StrategyPostBurnGrid = c("NeymanUntunedPTD","ActiveKNNUntunedPTD"),
+                    GoodDatAllInp3 = ForestCoverFormatted$GoodDat,
+                    ProxyDatAllInp3 = ForestCoverFormatted$ProxyDat,
+                    StrataAllInp3 = StrataForested,ParamOfInterestInp = "Population",
+                    RunPTDFuncInp = PTDRunLocalForestedLogisticReg,nSimPerSpec = 1000,
+                    computeRakingCIs = TRUE,RakingFamily = "binomial",OutcomeVarName = "Forested",gamma0 = gamma0Forested)
+
+save(ForestedLogRegSims_Raking,file = paste0(SimFolderSave,"ForestedLogRegSims_Raking.RData"))
+```
+
+```{r}
+set.seed(13)
+#Alpha-Fold Logistic Regression example, K=6, with raking (Neyman-only, see note above)
+AlphaFoldSims_Raking <- runSimsGridK_method(nTargTotInp = 5000,NP1Inp = 20000,BurnFracInp = 1/3,
+                    KPostBurnGrid = c(5),StrategyPostBurnGrid = c("NeymanUntunedPTD"),
+                    GoodDatAllInp3 = AlphaFoldFormatted$GoodDat,
+                    ProxyDatAllInp3 = AlphaFoldFormatted$ProxyDat,
+                    StrataAllInp3 = StrataAlphaFold,ParamOfInterestInp = "Interaction",
+                    RunPTDFuncInp = PTDRunLocalAlphaFoldLogisticReg,nSimPerSpec = 1000,
+                    computeRakingCIs = TRUE,RakingFamily = "binomial",OutcomeVarName = "IDR",gamma0 = gamma0AlphaFold)
+
+save(AlphaFoldSims_Raking,file = paste0(SimFolderSave,"AlphaFoldSims_Raking.RData"))
+```
+
+```{r}
+set.seed(15)
+#Synthetic Linear Regression example, K=6, with raking
+SyntheticRegSims_Raking <- runSimsGridK_method(nTargTotInp = 2000,NP1Inp = 20000,
+                                        BurnFracInp = 1/4,KPostBurnGrid = c(5),
+                    StrategyPostBurnGrid = c("NeymanUntunedPTD","ActiveKNNUntunedPTD"),
+                    GoodDatAllInp3 = GoodDatFormattedSynth,
+                    ProxyDatAllInp3 = ProxyDatFormattedSynth,
+                    StrataAllInp3 = StrataSynth,ParamOfInterestInp = "Z",
+                    RunPTDFuncInp = PTDRunLocalLRSynthY,nSimPerSpec = 1000,
+                    computeRakingCIs = TRUE,RakingFamily = "linear",OutcomeVarName = "Y",gamma0 = gamma0Synth)
+
+save(SyntheticRegSims_Raking,trueCoeffZSynth,file = paste0(SimFolderSave,"SyntheticLinearRegSim_Raking.RData"))
+```

@@ -1,0 +1,168 @@
+---
+title: "Run Grid-K Simulations: Original 5 Experiments (Figures 1 & S6)"
+author: "Dan Kluger"
+date: "`r Sys.Date()`"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+Reruns the 5 experiments from an earlier version of the paper. Three differences from that earlier version are:
+(i) `overlapThreshFactor` is now 0.25 (the shared architecture's default) instead of 0.01;
+(ii) the budget/overlap constraints are enforced via the closed-form Lemma F.1 solution
+(`find_OptimWith_overlap_budgetConst`) (iii) the Treecover quantile experiment now uses the up-to-date `weighted_PTD_quantile` (with Hall-Sheather bandwidth used to estimate for inverse Hessian) and after the final Phase II wave uses PiMat to estimate the sparsity.
+
+```{r}
+source("helper_function.R")
+source("TwoPhaseSamplingArchitecture.R")
+source("ActiveSamplingStrategies.R")
+source("WeightedPTDImplementations/weightedPTD.glm.R")
+source("WeightedPTDImplementations/weightedPTDquantile.R")
+library(dplyr)
+```
+
+```{r}
+datasetPath <- paste0(getwd(),"/Processed_Datasets/")
+load(paste0(datasetPath,"HousingPrice.RData"))
+load(paste0(datasetPath,"Treecover.RData"))
+load(paste0(datasetPath,"AlphaFold.RData"))
+```
+
+```{r}
+#Additional dataset processing
+AlphaFoldFormatted$GoodDat <- AlphaFoldFormatted$GoodDat %>% mutate(Interaction=`ubiq:acet_interaction`) %>% mutate(`ubiq:acet_interaction`=NULL)
+AlphaFoldFormatted$ProxyDat <- AlphaFoldFormatted$ProxyDat %>% mutate(Interaction=`ubiq:acet_interaction`) %>% mutate(`ubiq:acet_interaction`=NULL)
+
+ForestCoverFormatted <- TreecoverFormatted
+ForestCoverFormatted$GoodDat <- TreecoverFormatted$GoodDat %>% mutate(Forested=I(Treecover>10)) %>% mutate(Treecover=NULL)
+ForestCoverFormatted$ProxyDat <- TreecoverFormatted$ProxyDat %>% mutate(Forested=I(Treecover>10)) %>% mutate(Treecover=NULL)
+```
+
+```{r}
+SimFolderSave <- paste0(getwd(),"/SimulationResults/")
+```
+
+## Housing Price (linear regression)
+
+```{r}
+set.seed(1)
+PTDRunLocalHousingPriceLR <- function(ProxyDatInp,GoodDatInp,WeightsInp,alphaInp){
+   weighted_PTD_glm(ProxyDat = ProxyDatInp,GoodDat = GoodDatInp,InputWeights = WeightsInp,OutcomeVarName = "HousingPrice",RegType = "linear",alpha = alphaInp,TuningScheme = "OptDiagonal")
+}
+
+StrataHousing <- selectStrata(ProxyDatInp = HousingPriceFormatted$ProxyDat,varsForStratif = c("Nightlights","HousingPrice"),nStratVar = c(5,3))
+
+HousingPriceSims <- runSimsGridK_method(nTargTotInp = 1000,NP1Inp = 10000,BurnFracInp = 0.25,
+                    KPostBurnGrid = c(1,5,25),
+                    StrategyPostBurnGrid = c("NeymanUntunedPTD","ActiveKNNUntunedPTD"),
+                    GoodDatAllInp3 = HousingPriceFormatted$GoodDat,
+                    ProxyDatAllInp3 = HousingPriceFormatted$ProxyDat,
+                    StrataAllInp3 = StrataHousing,ParamOfInterestInp = "Nightlights",
+                    RunPTDFuncInp = PTDRunLocalHousingPriceLR,nSimPerSpec = 1000)
+
+save(HousingPriceSims,file = paste0(SimFolderSave,"HousingPriceSims.RData"))
+```
+
+## Forest Cover (logistic regression)
+
+```{r}
+set.seed(2)
+PTDRunLocalForestedLogisticReg <- function(ProxyDatInp,GoodDatInp,WeightsInp,alphaInp){
+   suppressWarnings(weighted_PTD_glm(ProxyDat = ProxyDatInp,GoodDat = GoodDatInp,InputWeights = WeightsInp,OutcomeVarName = "Forested",RegType = "logistic",alpha = alphaInp,TuningScheme = "OptDiagonal"))
+}
+
+StrataForested <- selectStrata(ProxyDatInp = ForestCoverFormatted$ProxyDat,varsForStratif = c("Forested","Population"),nStratVar = c(2,6))
+
+ForestedLogRegSims <- runSimsGridK_method(nTargTotInp = 1000,NP1Inp = 10000,BurnFracInp = 0.25,
+                    KPostBurnGrid = c(1,5,25),
+                    StrategyPostBurnGrid = c("NeymanUntunedPTD","ActiveKNNUntunedPTD"),
+                    GoodDatAllInp3 = ForestCoverFormatted$GoodDat,
+                    ProxyDatAllInp3 = ForestCoverFormatted$ProxyDat,
+                    StrataAllInp3 = StrataForested,ParamOfInterestInp = "Population",
+                    RunPTDFuncInp = PTDRunLocalForestedLogisticReg,nSimPerSpec = 1000)
+
+save(ForestedLogRegSims,file = paste0(SimFolderSave,"ForestedLogRegSims.RData"))
+```
+
+## AlphaFold (logistic regression)
+
+```{r}
+set.seed(3)
+PTDRunLocalAlphaFoldLogisticReg <- function(ProxyDatInp,GoodDatInp,WeightsInp,alphaInp){
+   suppressWarnings(weighted_PTD_glm(ProxyDat = ProxyDatInp,GoodDat = GoodDatInp,InputWeights = WeightsInp,OutcomeVarName = "IDR",RegType = "logistic",alpha = alphaInp,TuningScheme = "OptDiagonal"))
+}
+
+StrataAlphaFold <- selectStrata(ProxyDatInp = AlphaFoldFormatted$ProxyDat,varsForStratif = c("ubiquitinated","acetylated"),nStratVar = c(2,2))
+
+#for this dataset we use Neyman-only as in the earlier version of the paper
+AlphaFoldSims <- runSimsGridK_method(nTargTotInp = 5000,NP1Inp = 20000,BurnFracInp = 1/3,
+                    KPostBurnGrid = c(1,5,25),StrategyPostBurnGrid = c("NeymanUntunedPTD"),
+                    GoodDatAllInp3 = AlphaFoldFormatted$GoodDat,
+                    ProxyDatAllInp3 = AlphaFoldFormatted$ProxyDat,
+                    StrataAllInp3 = StrataAlphaFold,ParamOfInterestInp = "Interaction",
+                    RunPTDFuncInp = PTDRunLocalAlphaFoldLogisticReg,nSimPerSpec = 1000)
+
+save(AlphaFoldSims,file = paste0(SimFolderSave,"AlphaFoldSims.RData"))
+```
+
+## Treecover quantile (q=0.75)
+
+```{r}
+set.seed(4)
+PTDEstimateQuantileTreecover_q75 <- function(ProxyDatInp,GoodDatInp,WeightsInp,alphaInp,PiMat=NULL,WSparsityTheta=NULL){
+   weighted_PTD_quantile(ProxyDat = ProxyDatInp$Treecover,GoodDat = GoodDatInp$Treecover,InputWeights = WeightsInp,q=0.75,alpha = alphaInp,TuningScheme = "OptDiagonal",PiMat=PiMat,WSparsityTheta=WSparsityTheta)
+}
+
+#Subtracting 2 from the strata IDs: many samples have an estimated treecover of zero, which
+#would otherwise put strata #1 and #2 at zero samples and strata #3 at all samples with
+#proxy treecover exactly 0.
+StrataTreecover <- selectStrata(ProxyDatInp = TreecoverFormatted$ProxyDat,varsForStratif = c("Treecover"),nStratVar = c(15)) - 2
+
+TreecoverQuantile75Sims <- runSimsGridK_method(nTargTotInp = 1000,NP1Inp = 10000,BurnFracInp = 1/4,
+                    KPostBurnGrid = c(1,5,25),
+                    StrategyPostBurnGrid = c("NeymanUntunedPTD","ActiveKNNUntunedPTD"),
+                    GoodDatAllInp3 = TreecoverFormatted$GoodDat,
+                    ProxyDatAllInp3 = TreecoverFormatted$ProxyDat,
+                    StrataAllInp3 = StrataTreecover,ParamOfInterestInp = NULL,
+                    RunPTDFuncInp = PTDEstimateQuantileTreecover_q75,nSimPerSpec = 1000,
+                    quantileEstimationInputArgs = list(q = 0.75, proxyVar = "Treecover", rho0PrespecInp = NULL))
+
+save(TreecoverQuantile75Sims,file = paste0(SimFolderSave,"TreecoverQuantile75Sims.RData"))
+```
+
+## Synthetic (linear regression)
+
+```{r}
+set.seed(5)
+MSuper <- 3 * 10^6
+X <- rnorm(n = MSuper,mean = 0,sd = 1)
+Z <- rbinom(n = MSuper,size = 1,prob = 0.5)
+epsilonY <- rnorm(n = MSuper,mean = 0,sd = 1)+10*Z*rnorm(n = MSuper,mean = 0,sd = 1)+abs(X)*rnorm(n = MSuper,mean = 0,sd = 1)+3*Z*abs(X)*rnorm(n = MSuper,mean = 0,sd = 1)
+Y <-  X + Z + epsilonY
+LogitsTildeZUncent <- 4*Z+Y/sd(Y)+X
+PtildeZgivRest <- exp(LogitsTildeZUncent-mean(LogitsTildeZUncent))/(1+exp(LogitsTildeZUncent-mean(LogitsTildeZUncent)))
+tildeZ <- as.integer(I(runif(MSuper)< PtildeZgivRest))
+
+GoodDatFormattedSynth <- data.frame(Y,X,Z)
+ProxyDatFormattedSynth <- data.frame(Y,X,tildeZ)
+names(ProxyDatFormattedSynth) <- c("Y","X","Z")
+
+PTDRunLocalLRSynthY <- function(ProxyDatInp,GoodDatInp,WeightsInp,alphaInp){
+   weighted_PTD_glm(ProxyDat = ProxyDatInp,GoodDat = GoodDatInp,InputWeights = WeightsInp,OutcomeVarName = "Y",RegType = "linear",alpha = alphaInp,TuningScheme = "OptDiagonal")
+}
+
+StrataSynth <- selectStrata(ProxyDatInp = ProxyDatFormattedSynth,varsForStratif = c("Y","X","Z"),nStratVar = c(3,3,2))
+
+SyntheticRegSims <- runSimsGridK_method(nTargTotInp = 2000,NP1Inp = 20000,
+                                        BurnFracInp = 1/4,KPostBurnGrid = c(1,5,25),
+                    StrategyPostBurnGrid = c("NeymanUntunedPTD","ActiveKNNUntunedPTD"),
+                    GoodDatAllInp3 = GoodDatFormattedSynth,
+                    ProxyDatAllInp3 = ProxyDatFormattedSynth,
+                    StrataAllInp3 = StrataSynth,ParamOfInterestInp = "Z",
+                    RunPTDFuncInp = PTDRunLocalLRSynthY,nSimPerSpec = 1000)
+
+trueCoeffZSynth <- lm(Y ~., data = GoodDatFormattedSynth)$coefficients['Z']
+save(SyntheticRegSims,trueCoeffZSynth,file = paste0(SimFolderSave,"SyntheticLinearRegSim.RData"))
+```
